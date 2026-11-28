@@ -1106,7 +1106,75 @@
 
     /* -----------------------------------------------------------------
        队列 / 记录
+       -----------------------------------------------------------------
+       宿主每 180ms 推一次 download-state，以前这里每条消息都整块 innerHTML：
+       节点被换掉，CSS 里 .queue-bar i 的 width 过渡永远播不完，进度条是「跳」的，
+       而且每帧都要重新解析一遍这些元素的 HTML。
+
+       现在按 job.id 认领节点：任务增删 / 状态变化才重建那一行，
+       其余时间只改文字和进度条宽度 —— 过渡终于能跑起来，帧时间也降下来了。
        ----------------------------------------------------------------- */
+
+    /** 结构签名：id + 状态。只有这两样变了才需要重建 DOM。 */
+    function queueStructKey(job) {
+        return (job.id || '') + '§' + (job.status || 'queued');
+    }
+
+    function queueActionsHtml(status, id) {
+        /* 进行中给「暂停」，已暂停给「继续」；两个状态都能取消 */
+        if (status === 'running' || status === 'queued') {
+            return '<div class="queue-actions">' +
+                '<button class="queue-cancel" type="button" data-queue-pause="' + id + '">暂停</button>' +
+                '<button class="queue-cancel" type="button" data-queue-cancel="' + id + '">取消</button>' +
+            '</div>';
+        }
+        if (status === 'paused') {
+            return '<div class="queue-actions">' +
+                '<button class="queue-cancel queue-resume" type="button" data-queue-resume="' + id + '">继续</button>' +
+                '<button class="queue-cancel" type="button" data-queue-cancel="' + id + '">取消</button>' +
+            '</div>';
+        }
+        return '';
+    }
+
+    function queueRowHtml(job) {
+        const status = job.status || 'queued';
+        const id = escapeHtml(job.id);
+        return '<div class="queue-item is-' + status + '">' +
+            '<div class="queue-top"><b></b><span class="num"></span></div>' +
+            '<div class="queue-bar"><i></i></div>' +
+            '<div class="queue-meta"><span></span><span class="num"></span></div>' +
+            queueActionsHtml(status, id) +
+        '</div>';
+    }
+
+    function queueStatusText(job, progress) {
+        const status = job.status || 'queued';
+        if (status === 'running') return Math.round(progress) + '%';
+        if (status === 'queued') return '排队中';
+        if (status === 'done') return '已完成';
+        if (status === 'failed') return '失败';
+        if (status === 'paused') return '已暂停';
+        return '已取消';
+    }
+
+    let queueStruct = '';
+    let queueCells = [];
+
+    function rebuildQueue(host, wanted) {
+        host.innerHTML = wanted.map(queueRowHtml).join('');
+        // 重建这一次才需要按类名找节点，之后一直复用
+        queueCells = Array.from(host.children).map((row) => ({
+            row: row,
+            name: row.querySelector('.queue-top b'),
+            right: row.querySelector('.queue-top .num'),
+            bar: row.querySelector('.queue-bar i'),
+            meta: row.querySelector('.queue-meta span'),
+            total: row.querySelector('.queue-meta .num'),
+            lastWidth: -1
+        }));
+    }
+
     function renderQueue() {
         const host = $('#dlQueue');
         const count = $('#queueCount');
@@ -1115,50 +1183,53 @@
         if (count) {
             const active = jobs.filter((job) => job.status === 'running' || job.status === 'queued').length;
             const paused = jobs.filter((job) => job.status === 'paused').length;
-            count.textContent = active + ' 项进行中' + (paused ? ' · ' + paused + ' 项已暂停' : '');
+            const text = active + ' 项进行中' + (paused ? ' · ' + paused + ' 项已暂停' : '');
+            if (count.textContent !== text) count.textContent = text;
         }
 
         if (!host) return;
         if (!jobs.length) {
-            host.innerHTML = '<p class="queue-empty">队列是空的。安装原版游戏或下载 Mod 时，进度会显示在这里。</p>';
+            if (!host.firstElementChild || !host.firstElementChild.classList.contains('queue-empty')) {
+                queueStruct = '';
+                queueCells = [];
+                host.innerHTML = '<p class="queue-empty">队列是空的。安装原版游戏或下载 Mod 时，进度会显示在这里。</p>';
+            }
             return;
         }
 
-        host.innerHTML = jobs.slice().reverse().map((job) => {
+        const wanted = jobs.slice().reverse();
+        const struct = wanted.map(queueStructKey).join('|');
+
+        if (struct !== queueStruct || queueCells.length !== wanted.length) {
+            queueStruct = struct;
+            rebuildQueue(host, wanted);
+        }
+
+        for (let index = 0; index < wanted.length; index += 1) {
+            const job = wanted[index];
+            const cell = queueCells[index];
+            if (!cell) continue;
+
             const status = job.status || 'queued';
             const progress = status === 'queued' ? 0 : Math.max(0, Math.min(100, Number(job.progress) || 0));
-            const right = status === 'running' ? Math.round(progress) + '%'
-                : (status === 'queued' ? '排队中'
-                    : (status === 'done' ? '已完成'
-                        : (status === 'failed' ? '失败'
-                            : (status === 'paused' ? '已暂停' : '已取消'))));
             const speed = formatSpeed(job.speed);
             const phase = status === 'failed' && job.error ? job.error : (job.phase || '');
             const meta = [phase, speed].filter(Boolean).join(' · ');
-            const id = escapeHtml(job.id);
+            const totalText = job.total ? job.done + '/' + job.total : '';
 
-            /* 进行中给「暂停」，已暂停给「继续」；两个状态都能取消 */
-            let actions = '';
-            if (status === 'running' || status === 'queued') {
-                actions = '<div class="queue-actions">' +
-                    '<button class="queue-cancel" type="button" data-queue-pause="' + id + '">暂停</button>' +
-                    '<button class="queue-cancel" type="button" data-queue-cancel="' + id + '">取消</button>' +
-                '</div>';
-            } else if (status === 'paused') {
-                actions = '<div class="queue-actions">' +
-                    '<button class="queue-cancel queue-resume" type="button" data-queue-resume="' + id + '">继续</button>' +
-                    '<button class="queue-cancel" type="button" data-queue-cancel="' + id + '">取消</button>' +
-                '</div>';
+            if (cell.name.textContent !== (job.name || '下载任务')) cell.name.textContent = job.name || '下载任务';
+            const right = queueStatusText(job, progress);
+            if (cell.right.textContent !== right) cell.right.textContent = right;
+            if (cell.meta.textContent !== meta) cell.meta.textContent = meta;
+            if (cell.total.textContent !== totalText) cell.total.textContent = totalText;
+
+            // 宽度只在真的变了才写：CSS 有 480ms 过渡，反复写同一个值会让它一直重排
+            const width = Math.round(progress * 100) / 100;
+            if (cell.lastWidth !== width) {
+                cell.lastWidth = width;
+                cell.bar.style.width = width + '%';
             }
-
-            return '<div class="queue-item is-' + status + '">' +
-                '<div class="queue-top"><b>' + escapeHtml(job.name || '下载任务') + '</b><span class="num">' + right + '</span></div>' +
-                '<div class="queue-bar"><i style="width:' + progress + '%"></i></div>' +
-                '<div class="queue-meta"><span>' + escapeHtml(meta) + '</span>' +
-                    '<span>' + (job.total ? job.done + '/' + job.total : '') + '</span></div>' +
-                actions +
-            '</div>';
-        }).join('');
+        }
     }
 
     function renderHistory() {
@@ -1198,36 +1269,55 @@
         return 'auto';
     }
 
+    /* 两排「下载源」按钮是 index.html 里的静态节点，不会在别处重画：
+       把它们缓存下来，别每条 download-state 都用 $$ 全文档扫两遍（静态页面 1600+ 节点）。 */
+    let sourceButtonsCache = null;
+    let modSourceButtonsCache = null;
+
+    function sourceButtons() {
+        if (!sourceButtonsCache) sourceButtonsCache = $$('[data-source], [data-dl-source]');
+        return sourceButtonsCache;
+    }
+
+    function modSourceButtons() {
+        if (!modSourceButtonsCache) modSourceButtonsCache = $$('[data-mod-source], [data-dl-mod-source]');
+        return modSourceButtonsCache;
+    }
+
+    /** 只在真的变了才写 textContent / class，省掉一串无意义的样式失效。 */
+    function setText(el, text) {
+        if (el && el.textContent !== text) el.textContent = text;
+    }
+
+    function paintPressed(btn, active) {
+        const pressed = String(active);
+        if (btn.classList.contains('is-active') !== active) btn.classList.toggle('is-active', active);
+        if (btn.getAttribute('aria-pressed') !== pressed) btn.setAttribute('aria-pressed', pressed);
+    }
+
     function renderSource() {
         const source = state.source || 'bmclapi';
-        $$('[data-source], [data-dl-source]').forEach((btn) => {
+        sourceButtons().forEach((btn) => {
             const value = btn.dataset.source || btn.dataset.dlSource || '';
             const normalized = value === '官方源' || value === 'official' ? 'official' : 'bmclapi';
-            const active = normalized === source;
-            btn.classList.toggle('is-active', active);
-            btn.setAttribute('aria-pressed', String(active));
+            paintPressed(btn, normalized === source);
         });
-        const note = $('#dlMirrorNote');
-        if (note) note.textContent = source === 'official' ? '官方直连' : '国内镜像';
-        const settingsNote = $('#setDownloadSourceNote');
-        if (settingsNote) settingsNote.textContent = source === 'official' ? 'Mojang 官方源（国内可能很慢）' : '当前 BMCLAPI 国内镜像';
+        setText($('#dlMirrorNote'), source === 'official' ? '官方直连' : '国内镜像');
+        setText($('#setDownloadSourceNote'),
+            source === 'official' ? 'Mojang 官方源（国内可能很慢）' : '当前 BMCLAPI 国内镜像');
 
         /* 社区资源那一组 */
         const modSource = normalizeModSource(state.modrinthSource);
-        $$('[data-mod-source], [data-dl-mod-source]').forEach((btn) => {
+        modSourceButtons().forEach((btn) => {
             const value = normalizeModSource(btn.dataset.modSource || btn.dataset.dlModSource || '');
-            const active = value === modSource;
-            btn.classList.toggle('is-active', active);
-            btn.setAttribute('aria-pressed', String(active));
+            paintPressed(btn, value === modSource);
         });
         /* 「自动」档一旦在本次运行里退回镜像，就把状态直接写出来，省得用户以为还是官方 */
         const modText = modSource === 'auto' && state.modrinthFallback
             ? '已切到 MCIM 镜像'
             : MOD_SOURCE_SHORT[modSource];
-        const modNote = $('#dlModMirrorNote');
-        if (modNote) modNote.textContent = modText;
-        const modSettingsNote = $('#setModSourceNote');
-        if (modSettingsNote) modSettingsNote.textContent = '当前 ' + MOD_SOURCE_LABEL[modSource];
+        setText($('#dlModMirrorNote'), modText);
+        setText($('#setModSourceNote'), '当前 ' + MOD_SOURCE_LABEL[modSource]);
     }
 
     /* -----------------------------------------------------------------
@@ -1272,7 +1362,44 @@
 
     /* -----------------------------------------------------------------
        宿主消息
-       ----------------------------------------------------------------- */
+       -----------------------------------------------------------------
+       download-state 是 180ms 一次的流：状态先记下来（很便宜），
+       真正的 DOM 写入合并到下一帧，一帧最多画一次。 */
+    let paintPending = false;
+    let lastSourceKey = null;
+
+    function sourceKey() {
+        return [state.source || '', state.modrinthSource || '', state.modrinthFallback ? 1 : 0].join('§');
+    }
+
+    function paintDownloadState() {
+        const key = sourceKey();
+        if (key !== lastSourceKey) {
+            lastSourceKey = key;
+            renderSource();
+        }
+        renderQueue();
+
+        if (currentTab() === 'version') {
+            const signature = versionSignature();
+            const now = Date.now();
+            if (signature !== lastVersionSignature && now - lastVersionRender > 500) {
+                lastVersionSignature = signature;
+                lastVersionRender = now;
+                renderVersions();
+            }
+        }
+    }
+
+    function scheduleDownloadPaint() {
+        if (paintPending) return;
+        paintPending = true;
+        window.requestAnimationFrame(() => {
+            paintPending = false;
+            paintDownloadState();
+        });
+    }
+
     function onHostMessage(data) {
         if (!data || typeof data.type !== 'string') return;
 
@@ -1281,17 +1408,7 @@
             if (data.source) state.source = data.source;
             if (data.modrinthSource) state.modrinthSource = normalizeModSource(data.modrinthSource);
             state.modrinthFallback = data.modrinthFallback === true;
-            renderSource();
-            renderQueue();
-            if (currentTab() === 'version') {
-                const signature = versionSignature();
-                const now = Date.now();
-                if (signature !== lastVersionSignature && now - lastVersionRender > 500) {
-                    lastVersionSignature = signature;
-                    lastVersionRender = now;
-                    renderVersions();
-                }
-            }
+            scheduleDownloadPaint();
             return;
         }
 
@@ -1340,11 +1457,17 @@
         /* 分类 tab */
         $$('[data-dl-tab]').forEach((btn) => btn.addEventListener('click', () => setDownloadCategory(btn.dataset.dlTab)));
 
-        /* 版本搜索 */
+        /* 版本搜索：每敲一个字重画 700+ 个版本行太贵，攒 140ms 再画一次 */
         const search = $('#dlSearch');
         if (search) {
+            let timer = 0;
             search.addEventListener('input', () => {
-                if (currentTab() === 'version') renderVersions();
+                if (currentTab() !== 'version') return;
+                window.clearTimeout(timer);
+                timer = window.setTimeout(() => {
+                    timer = 0;
+                    renderVersions();
+                }, 140);
             });
         }
 

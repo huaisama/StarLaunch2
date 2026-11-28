@@ -69,14 +69,29 @@
 
    · 元素属性：覆盖玻璃面板这类「颜色来自 rgb 三元组」的表面，
      变量本身插值不了，只能让元素自己的 background-color 过去。
+     这里只列真的看得见的容器，不再是 html.is-theming *：给整份文档
+     1600+ 个元素各挂一堆 transition-property，380ms 内每帧整文档
+     重算样式 + 全视口重绘，切明暗 / 换壁纸 / 点色板会明显掉帧。
    · 注册过的颜色变量（theme.js 里 CSS.registerProperty）：让写在
      渐变里的 var(--brand) 也能逐帧重算，普通 transition 做不到。 */
-html.is-theming,
-html.is-theming *,
-html.is-theming *::before,
-html.is-theming *::after {
-    transition-property: background-color, border-color, color, fill, stroke,
-        outline-color, box-shadow, text-decoration-color !important;
+html.is-theming body,
+html.is-theming .backdrop,
+html.is-theming .panel,
+html.is-theming .slab,
+html.is-theming .rail,
+html.is-theming .set-head,
+html.is-theming .set-block,
+html.is-theming .popover,
+html.is-theming .modal-card,
+html.is-theming .toast,
+html.is-theming .inst-pop,
+html.is-theming .sl-menu,
+html.is-theming .launch-hint,
+html.is-theming .launch-dock,
+html.is-theming .hero,
+html.is-theming .tb-status,
+html.is-theming .avatar {
+    transition-property: background-color, border-color, color !important;
     transition-duration: 380ms !important;
     transition-timing-function: var(--ease) !important;
 }

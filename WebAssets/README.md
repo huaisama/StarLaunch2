@@ -79,11 +79,18 @@ Minecraft 启动器（WebView2 宿主）的界面层。**Material You 动态配�
 ### 过渡为什么会被「掐掉」（改之前先看）
 
 换壁纸的流程是「画新图 → 立刻取色 → 换主题色」，取色几十毫秒就完成。
-换色期间 `<html>` 上会挂 `.is-theming`，`css/13-misc.css` 里那条
-`html.is-theming *` 会把**所有元素**的 `transition-property` 整条换成颜色属性
-（还带 `!important`），正在跑的壁纸淡入会被直接取消、跳到终值——看起来就是
-「切换没有过渡」。所以背景层（`.backdrop__photo` / `.backdrop__ambient`）和
-卡片折叠（`.x-card-body`）各自有一条权重更高的规则把过渡属性拨回来。
+换色期间 `<html>` 上会挂 `.is-theming`，`css/13-misc.css` 里那段规则会把
+**玻璃面、浮层、舞台底色**（`.panel` / `.slab` / `.rail` / `.modal-card` / `.toast` …）
+的 `transition-property` 换成颜色属性（带 `!important`），正在跑的壁纸淡入会被
+直接取消、跳到终值——看起来就是「切换没有过渡」。所以背景层
+（`.backdrop__photo` / `.backdrop__ambient`）和卡片折叠（`.x-card-body`）各自有一条
+权重更高的规则把过渡属性拨回来。
+
+这段规则以前是 `html.is-theming *`（含 `::before` / `::after`），等于给整份文档
+1600+ 个元素各挂 8 项 `transition-property`：380ms 里每帧整文档重算样式 + 全视口重绘，
+切明暗 / 换壁纸 / 点色板都会掉帧。现在只列真的靠 `--glass-rgb` 这类**三元组变量**取色的
+容器（它们没法靠变量插值，必须让元素自己过渡），正文颜色和渐变里的 `var(--brand)`
+由 `theme.js` 里 `CSS.registerProperty` 注册过的 `<color>` 变量逐帧插值，不依赖这条规则。
 
 **往 `.is-theming` 里加全局 `transition-*` 之前，先想一遍还有哪些动画会在
 同一个窗口期里跑。** 更稳妥的做法是给它们单独写一条覆盖规则，别指望
@@ -113,6 +120,26 @@ Minecraft 启动器（WebView2 宿主）的界面层。**Material You 动态配�
 看起来像没擦干净。这里按 Material 3 规范处理 —— menu / dialog 用面层级容器，
 只有承载层才是「有模糊的半透明」。
 
+## 极简模式
+
+`theme.js` 把 `state.minimal` 写成 `<html data-minimal="on|off">`，剩下全交给
+`css/18-minimal.css`：
+
+| 收掉 | 结果 |
+| --- | --- |
+| 主视觉（吉祥物 / 光斑）、格言、版本标签 | 主页头部变成「问候 + 时间 + 一排图标按钮」 |
+| 公告面板、本周游戏面板 | 主页只剩当前实例与账户，内容垂直居中 |
+| 导航文字标签 | 侧栏从 80px 收到 56px，只剩图标（`aria-label` 在 `index.html` 里补了） |
+| 快捷操作的文字 | 变成 32×32 的图标按钮，`title` / `aria-label` 保留 |
+
+三个入口等价：设置 → 外观 → 极简模式、标题栏上的「布局」按钮、`Ctrl+Shift+M`。
+状态跟着 `starlaunch.theme.v4` 落盘，「恢复默认」会把它一起还原。
+
+它**不碰颜色、材质和动效**，所以和「性能模式」是两件事，可以同时开：
+性能模式省 GPU（关模糊 / 泛光 / 背景动画），极简模式省视线（收装饰 / 收面板）。
+被收掉的节点仍然在 DOM 里，切回来立刻恢复 —— 加新的主页装饰时，
+记得在 `18-minimal.css` 里想一下「极简模式下它该不该出现」。
+
 ## 宿主桥接
 
 标题栏继续沿用 `.custom-titlebar`（整条 `app-region: drag`，按钮 `no-drag`），
@@ -126,6 +153,10 @@ new CustomEvent('starlaunch:window-control', { detail: { action } })   // 3. DOM
 
 `MainWindow.xaml.cs` 已开启 `IsNonClientRegionSupportEnabled`，监听 `window-control`
 消息，并额外处理 `open-wallpapers`（打开壁纸目录）。网页端不用改就能用。
+
+权限相关的两条消息：`restart-as-admin` / `restart-as-user`（设置 → 窗口 →「运行权限」）。
+exe 清单是 `asInvoker`，默认普通权限；宿主收到前者会用 `ShellExecuteEx` 的 `runas`
+弹一次 UAC，同意后新实例接管、旧窗口关掉。
 
 ## 关于 mcu.js
 
@@ -151,11 +182,25 @@ node tools/build-mcu.mjs
 - 移除了全屏遮罩层和噪点层，切换页面时不再整屏重绘；
 - 滑杆输入合并到 `requestAnimationFrame`，且玻璃 / 模糊 / 泛光只更新材质变量，
   不重算 56 个 M3 颜色角色；松手时才写一次 `localStorage`；
+  **源色取色器（`type=color`）也走这条合并路径**，拖动色环不会每个事件重算一次色板；
 - 色板条、源色圆点、变体 chip 只在源色 / 变体 / 明暗 / 角色变化时重建；
 - 壁纸取色结果按 URL 缓存，轮播前预加载下一张，换图用双图层交叉淡入；
 - 切换页面时主要区块按 DOM 顺序以 40ms 递增延迟浮入，单个动画 460ms；
 - 「设置 → 性能模式」一次性关掉模糊、泛光和背景动画，并改用不透明底色；
-- 窗口切到后台时 `.is-idle` 暂停装饰动画，壁纸轮播也暂停；
+- 「极简模式」（`css/18-minimal.css`）把主页的主视觉、公告、周报和导航文字收掉：
+  既少了视线干扰，也少了几块合成层和两个长列表（壁纸与氛围光仍然保留）；
+- 窗口切到后台 **或鼠标键盘 10 秒没有输入** 时挂 `.is-idle` 暂停装饰动画
+  （氛围光一直在漂移，玻璃层就得每帧重新采样背景，这是最常驻的一笔合成开销）；
+- 启动日志只 append 新增的那几行、超出 300 行从头部删节点，落盘节流到 1 秒，
+  面板收着时连 DOM 都不碰（以前每帧整块重画 300 行 + 同步写一次 localStorage）；
+- 下载队列按 `job.id` 复用节点：任务增删 / 状态变化才重建那一行，
+  进度只改文字和 `width`，`.queue-bar i` 的过渡终于能播完；
+  `download-state` 的绘制合并到下一帧，下载源按钮的节点表也只查一次；
+- Mod / 光影 / 材质包的搜索改成 `row.hidden`（不重建列表、不重新请求图标），
+  图标按「进入视野才取」加载（IntersectionObserver，上下各留 240px），
+  宿主不用为一个 200 个 Mod 的实例一次性解压 200 个 jar；
+- 拖选和主视觉视差缓存盒模型：拖动时的行表 / 下标表 / 内容区位置只在按下时量一次，
+  `mousemove` 的处理合并到 `requestAnimationFrame`，不再每次移动都强制同步布局；
 - 遵循 `prefers-reduced-motion`。
 
 ## 数据位置

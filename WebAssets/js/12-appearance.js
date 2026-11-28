@@ -21,6 +21,8 @@
     let wallpaperSignature = '';
     let themeFrame = 0;
     let pendingThemePatch = null;
+    // 上一次看到的极简模式状态：切换时导航宽度会变，滑块要重新量位置
+    let lastMinimalMode = null;
 
     /* -----------------------------------------------------------------
        壁纸库折叠
@@ -214,6 +216,20 @@
         if (blurInput) blurInput.disabled = Boolean(state.performance);
         const glowInput = $('#glowRange');
         if (glowInput) glowInput.disabled = Boolean(state.performance);
+
+        /* 极简模式：设置页的开关和标题栏按钮是同一个状态 */
+        const minimal = Boolean(state.minimal);
+        const minimalSwitch = $('#minimalSwitch');
+        if (minimalSwitch) minimalSwitch.setAttribute('aria-checked', String(minimal));
+        const tbMinimal = $('#tbMinimal');
+        if (tbMinimal) tbMinimal.setAttribute('aria-pressed', String(minimal));
+
+        // 导航宽度跟着变（80 → 56），选中滑块得重新量一次，否则会停在旧位置
+        if (lastMinimalMode !== null && lastMinimalMode !== minimal) {
+            const ui = SL.core.mod('ui');
+            if (ui && typeof ui.syncRailGlide === 'function') ui.syncRailGlide();
+        }
+        lastMinimalMode = minimal;
     }
 
     function renderWallpaperUI() {

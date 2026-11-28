@@ -383,22 +383,129 @@
             pad2(date.getHours()) + ':' + pad2(date.getMinutes()) + ':' + pad2(date.getSeconds());
     }
 
+    /*
+       这块以前的做法是「每帧整块重画 + 同步写 localStorage」：
+       宿主 150ms 推一批、一批可能几十行，300 行 map/join 再读 scrollHeight
+       就是每帧一次强制布局 + 一次跨进程的 setItem，游戏一启动界面就发涩。
+
+       现在分三件事：
+         · 只 append 新增的那几行，超出 300 行从头部删节点（DOM 行数和数组序号对得上）；
+         · 落盘 1 秒一次（300 条的 JSON.stringify 不值得每帧做）；
+         · 面板收着（公告还没全读完 / 不在主页）就干脆不碰 DOM，等它显示时整体补一次。
+    */
+    const LOG_MAX_LINES = 300;
+    let logSeq = 0;
+    let domLastN = -1;    // DOM 里最后一行的序号（-1 = DOM 还没画过 / 已经作废）
+    let domCount = 0;     // DOM 里当前有几行（空状态占位不算）
+    let logStale = true;  // DOM 和数组已经对不上，下次要整块重画
+    let logStoreTimer = 0;
+
+    // 从 localStorage 读出来的老记录没有序号，这里补上（序号只在本会话内有效）
+    launchLog.forEach((entry, index) => {
+        if (!entry || typeof entry !== 'object') return;
+        if (typeof entry.n !== 'number') entry.n = index + 1;
+        if (entry.n > logSeq) logSeq = entry.n;
+    });
+
+    /** 日志面板是否真的看得见：收着的面板不动 DOM，省一整轮 parse + layout。 */
+    function launchLogVisible() {
+        const custom = $('#noticeCustom');
+        if (custom && custom.hidden) return false;
+        return true;
+    }
+
+    function logLineNode(entry) {
+        const line = document.createElement('div');
+        line.className = 'log-line';
+        const time = document.createElement('span');
+        time.className = 'log-time num';
+        time.textContent = formatLogTime(entry.t);
+        const text = document.createElement('span');
+        text.className = 'log-text';
+        text.textContent = entry.line;
+        line.appendChild(time);
+        line.appendChild(text);
+        return line;
+    }
+
+    function rebuildLaunchLogDom(list) {
+        list.textContent = '';
+        if (!launchLog.length) {
+            domLastN = -1;
+            domCount = 0;
+            logStale = false;
+            return;
+        }
+        const frag = document.createDocumentFragment();
+        launchLog.forEach((entry) => frag.appendChild(logLineNode(entry)));
+        list.appendChild(frag);
+        domLastN = launchLog[launchLog.length - 1].n;
+        domCount = launchLog.length;
+        logStale = false;
+    }
+
     function renderLaunchLog() {
         const list = $('#noticeLogList');
         const meta = $('#noticeLogMeta');
         if (!list) return;
 
+        if (!launchLogVisible()) {
+            logStale = true;
+            return;
+        }
+
         if (!launchLog.length) {
-            list.innerHTML = '<p class="notice-log-empty">还没有启动记录。启动一次游戏后，日志会出现在这里。</p>';
+            list.textContent = '';
+            const empty = document.createElement('p');
+            empty.className = 'notice-log-empty';
+            empty.textContent = '还没有启动记录。启动一次游戏后，日志会出现在这里。';
+            list.appendChild(empty);
+            domLastN = -1;
+            domCount = 0;
+            logStale = false;
             if (meta) meta.textContent = '暂无记录';
             return;
         }
 
-        list.innerHTML = launchLog.map((entry) =>
-            '<div class="log-line"><span class="log-time num">' + escapeHtml(formatLogTime(entry.t)) + '</span>' +
-            '<span class="log-text">' + escapeHtml(entry.line) + '</span></div>'
-        ).join('');
-        if (meta) meta.textContent = '共 ' + launchLog.length + ' 行';
+        const lastN = launchLog[launchLog.length - 1].n;
+
+        /* 对不上的几种情况：被清空过、之前没画（面板收着）、数组被整块换掉。
+           这时候只能整块重画；正常追加走下面的增量路径。 */
+        if (logStale || domLastN < 0 ||
+            list.children.length !== domCount ||
+            !list.firstElementChild ||
+            list.firstElementChild.tagName === 'P' ||
+            domLastN > lastN)
+        {
+            rebuildLaunchLogDom(list);
+        } else {
+            // 新增的那几行：序号比 DOM 里最后一行大的都是新的。
+            // 一次推来的行数可能超过 300，数组前面已经被挤掉了，所以从尾巴往回数。
+            const added = lastN - domLastN;
+            if (added > 0) {
+                let index = launchLog.length - added;
+                if (index < 0) index = 0;
+                const frag = document.createDocumentFragment();
+                for (; index < launchLog.length; index += 1) {
+                    frag.appendChild(logLineNode(launchLog[index]));
+                }
+                list.appendChild(frag);
+            }
+
+            // 数组头部被 300 行上限挤出去的，DOM 里也删掉：数量对齐数组长度就行，
+            // 不用去数序号有没有跳号（一次几百行的时候序号是跳的）。
+            while (list.children.length > launchLog.length && list.firstElementChild) {
+                list.removeChild(list.firstElementChild);
+            }
+            domLastN = lastN;
+            domCount = list.children.length;
+        }
+
+        if (meta) {
+            const text = '共 ' + launchLog.length + ' 行';
+            if (meta.textContent !== text) meta.textContent = text;
+        }
+        // 日志是「追加型」的，贴着底部才看得见最新几行
         list.scrollTop = list.scrollHeight;
     }
 
@@ -406,19 +513,35 @@
        -----------------------------------------------------------------
        宿主的日志是 150ms 一批推过来的，游戏起来后一秒能有几百行。
        逐行 renderLaunchLog() 会把整块 DOM 重画几百遍，界面直接卡住；
-       这里改成「先攒着，下一帧画一次」，计数也跟着省下来。 */
+       这里改成「先攒着，下一帧画一次」，落盘再单独节流到 1 秒。 */
     let launchLogPending = false;
+
+    function writeLaunchLogStoreSoon() {
+        if (logStoreTimer) return;
+        logStoreTimer = window.setTimeout(() => {
+            logStoreTimer = 0;
+            writeStore(STORE.launchLog, launchLog);
+        }, 1000);
+    }
 
     function flushLaunchLog() {
         if (!launchLogPending) return;
         launchLogPending = false;
-        writeStore(STORE.launchLog, launchLog);
+        writeLaunchLogStoreSoon();
         renderLaunchLog();
     }
 
+    function pushLaunchLogLine(text) {
+        logSeq += 1;
+        launchLog.push({ n: logSeq, t: Date.now(), line: text });
+        while (launchLog.length > LOG_MAX_LINES) launchLog.shift();
+    }
+
     function recordLaunchLog(line) {
-        launchLog.push({ t: Date.now(), line: String(line) });
-        while (launchLog.length > 300) launchLog.shift();
+        if (line == null) return;
+        const text = String(line);
+        if (!text) return;
+        pushLaunchLogLine(text);
         if (launchLogPending) return;
         launchLogPending = true;
         window.requestAnimationFrame(flushLaunchLog);
@@ -427,14 +550,15 @@
     function recordLaunchLogLines(lines) {
         if (!lines) return;
         const list = Array.isArray(lines) ? lines : [String(lines)];
+        let added = false;
         list.forEach((line) => {
             if (line == null) return;
             const text = String(line);
             if (!text) return;
-            launchLog.push({ t: Date.now(), line: text });
+            pushLaunchLogLine(text);
+            added = true;
         });
-        while (launchLog.length > 300) launchLog.shift();
-        if (launchLogPending) return;
+        if (!added || launchLogPending) return;
         launchLogPending = true;
         window.requestAnimationFrame(flushLaunchLog);
     }
@@ -442,9 +566,19 @@
     function clearLaunchLog() {
         launchLog.length = 0;
         writeStore(STORE.launchLog, launchLog);
+        logStale = true;
         renderLaunchLog();
         toast('启动日志已清空', 'i-info');
     }
+
+    // 关掉窗口前把还没落盘的日志写进去（宿主可能很快就结束了）
+    window.addEventListener('pagehide', () => {
+        if (logStoreTimer) {
+            window.clearTimeout(logStoreTimer);
+            logStoreTimer = 0;
+            writeStore(STORE.launchLog, launchLog);
+        }
+    });
 
     /* ── 设置区 ──────────────────────────────────────────── */
     function renderNoticeSettings() {

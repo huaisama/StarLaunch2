@@ -1,0 +1,154 @@
+/* =====================================================================
+   StarLaunch · 极简模式
+   ---------------------------------------------------------------------
+   <html data-minimal="on"> 时生效（theme.js 写入，设置页开关 / 标题栏
+   按钮 / Ctrl+Shift+M 都能切，状态存在 starlaunch.theme.v4 里）。
+
+   目标：一屏只看得到「问候 + 当前实例 + 启动」，装饰能收就收。
+
+   和「性能模式」的分工（两个可以一起开）：
+     · 性能模式省 GPU：关模糊、泛光、背景动画，玻璃改实底；
+     · 极简模式省视线：收掉主视觉、公告、周报、导航文字，间距收紧。
+       颜色、壁纸、页面切换动效都还在 —— 它不是「低配」，是「少看」。
+
+   收掉的东西仍然在 DOM 里，切回来立刻恢复；不需要为它改任何渲染逻辑。
+   ===================================================================== */
+
+/* ── 骨架：导航从 80px 收到 56px，整体间距小一号 ───────────────── */
+[data-minimal="on"] {
+    --rail-w: 56px;
+    --gap: 10px;
+}
+
+[data-minimal="on"] .rail {
+    padding: 8px 6px;
+}
+
+/* 导航只剩图标。aria-label 在 index.html 里补了，屏幕阅读器照样读得出来。 */
+[data-minimal="on"] .rail-label {
+    display: none;
+}
+
+[data-minimal="on"] .rail-item {
+    padding: 12px 2px;
+    gap: 0;
+}
+
+[data-minimal="on"] .rail-item .icon {
+    width: 1.3em;
+    height: 1.3em;
+}
+
+/* 选中药丸跟着收窄：rail 的左右内边距从 8 变 6，这里要同步 */
+[data-minimal="on"] .rail-glide {
+    left: 6px;
+    right: 6px;
+}
+
+/* ── 主页头部：主视觉、格言、标签整块收掉 ─────────────────────── */
+[data-minimal="on"] .hero {
+    grid-template-columns: minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 2px 6px 0;
+}
+
+[data-minimal="on"] .hero-art,
+[data-minimal="on"] .hero-quote,
+[data-minimal="on"] .hero-tags {
+    display: none;
+}
+
+[data-minimal="on"] .hero-title {
+    margin: 4px 0 6px;
+    font-size: calc(var(--fs-display) - 8px);
+}
+
+/* 快捷操作：文字收掉，变成一排图标按钮。label 走 aria-label / title，
+   点击区域从 32×32 起，不会因为没文字就变得难点。 */
+[data-minimal="on"] .hero-quick {
+    margin-top: 12px;
+    gap: 6px;
+}
+
+[data-minimal="on"] .quick {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+}
+
+[data-minimal="on"] .quick span {
+    display: none;
+}
+
+[data-minimal="on"] .quick .icon {
+    width: 15px;
+    height: 15px;
+}
+
+/* ── 主页内容：公告 + 本周游戏整块收掉，只剩实例与账户 ─────────── */
+[data-minimal="on"] .home-grid {
+    display: none;
+}
+
+/* 内容少了以后，别让整块贴在窗口顶上、下面空一大片：
+   主页撑满舞台高度（min-height: 100% 对着 .stage 的确定高度算），
+   剩下那几块在垂直方向居中。 */
+[data-minimal="on"] #view-home.is-active {
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+}
+
+[data-minimal="on"] .home {
+    flex: 1;
+    gap: 10px;
+    /* safe center：窗口特别矮、内容比舞台高的时候退回顶端对齐，
+       不会把标题挤到滚动区外面去（老引擎不认 safe 就退化成 flex-start，同样安全）。 */
+    justify-content: safe center;
+    padding-bottom: 36px;
+}
+
+[data-minimal="on"] .home-row {
+    grid-template-columns: minmax(0, 1.8fr) minmax(250px, 0.75fr);
+}
+
+/* 启动台内部的留白也收一点，让「启动游戏」更靠上 */
+[data-minimal="on"] .slab--launch {
+    gap: 10px;
+    padding: 12px;
+}
+
+/* ── 其它页面：只收紧页面留白，说明文字不动 ────────────────────── */
+[data-minimal="on"] .page {
+    padding-top: 2px;
+    padding-bottom: 18px;
+}
+
+[data-minimal="on"] .page-head {
+    margin-bottom: 14px;
+}
+
+/* ── 标题栏上的快捷开关：按下时亮成品牌色 ─────────────────────── */
+.custom-titlebar .tb-btn--minimal[aria-pressed="true"] {
+    background: rgba(var(--brand-rgb), 0.16);
+    color: var(--brand);
+}
+
+/* 极简模式下标题栏也跟着瘦一点，和收窄的导航对齐 */
+[data-minimal="on"] .custom-titlebar {
+    padding: 0 10px;
+}
+
+[data-minimal="on"] .shell {
+    gap: 10px;
+    padding: 0 10px 10px;
+}
+
+/* 窄窗口本来就单列了，别再被上面的双列规则盖掉 */
+@media (max-width: 1120px) {
+    [data-minimal="on"] .home-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}

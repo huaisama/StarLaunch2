@@ -188,6 +188,8 @@
        浏览器预览没有宿主，只提示一句。
        ----------------------------------------------------------------- */
     let memBusy = false;
+    // 普通权限的清理不彻底时提示一次提权；一次会话只问一次
+    let memElevationPrompted = false;
 
     function formatMemBytes(value) {
         const bytes = Number(value) || 0;
@@ -252,11 +254,37 @@
             }
         }
 
+        // 普通权限下「清待机列表 / 限制文件缓存」两步会失败（其余步骤照跑），
+        // 第一次遇到时给一个提权出口，一次会话只问一次，别每次点都弹窗
+        if (data.elevated === false && !memElevationPrompted) {
+            memElevationPrompted = true;
+            promptElevation();
+        }
+
         // 设置页的内存条跟着刷新一次
         const settingsMod = SL.core.mod('settings');
         if (settingsMod && typeof settingsMod.refreshMemoryStatus === 'function') {
             settingsMod.refreshMemoryStatus();
         }
+    }
+
+    /** 一次会话只问一次：普通权限的内存清理不彻底，要不要提权重来一遍。 */
+    function promptElevation() {
+        if (typeof uiMod.dialog !== 'function') return;
+        uiMod.dialog({
+            title: '更彻底的内存清理',
+            message: '当前是普通权限，「清空待机列表」和「限制系统文件缓存」两步没生效' +
+                '（压空闲进程工作集那几步已经跑完）。\n\n' +
+                '以管理员身份重启 StarLaunch 后这两步才会生效，重启时系统会弹一次 UAC。',
+            okLabel: '以管理员身份重启',
+            cancelLabel: '不用了'
+        }).then((confirmed) => {
+            if (!confirmed) return;
+            const hostMod = SL.core.mod('host');
+            if (!hostMod || typeof hostMod.hostPost !== 'function') return;
+            if (!hostMod.hostPost({ type: 'restart-as-admin' })) return;
+            toast('正在请求管理员权限（会弹 UAC）…', 'i-refresh');
+        });
     }
 
     function bindMemoryOptimize() {
@@ -289,13 +317,25 @@
         return (Number(seconds) || 0) / 3600;
     }
 
+    /** 柱子的 tooltip 用更细的口径：不到一小时说分钟，别把 20 分钟写成 0.3 小时。 */
+    function spanText(seconds) {
+        const total = Math.max(0, Number(seconds) || 0);
+        if (total <= 0) return '没玩';
+        if (total < 60) return '不到 1 分钟';
+        if (total < 3600) return Math.round(total / 60) + ' 分钟';
+        return (total / 3600).toFixed(1) + ' 小时';
+    }
+
     function renderWeek(week) {
         const chart = $('#weekChart');
         if (!chart) return;
 
         const days = (week && Array.isArray(week.days)) ? week.days : [];
+        const daySessions = (week && Array.isArray(week.daySessions)) ? week.daySessions : [];
         const total = Number(week && week.totalSeconds) || 0;
         const sessions = Number(week && week.sessions) || 0;
+        // 宿主的计数门槛（默认 30 秒）：不到这个时长的启动不算「进到游戏里」
+        const minSeconds = Number(week && week.minSeconds) || 30;
         // deltaPercent 可能是 null（上周同期一分钟都没玩 = 没有可比的基数）。
         // 别用 Number(x) || 0：那会把 null 变成 0，界面上就出现一个假的「+0%」。
         const rawDelta = week ? week.deltaPercent : null;
@@ -307,10 +347,26 @@
         const lastWeek = Number(week && week.lastWeekSeconds) || 0;
 
         const totalEl = $('#weekTotal');
-        if (totalEl) totalEl.textContent = hoursOf(total).toFixed(1);
+        const unitEl = $('#weekTotalUnit');
+        if (totalEl) {
+            // 一周不到一小时就换成分钟显示，写「0.0 小时」等于什么都没说
+            if (total > 0 && total < 3600) {
+                totalEl.textContent = String(Math.max(1, Math.round(total / 60)));
+                if (unitEl) unitEl.textContent = '分钟';
+            } else {
+                totalEl.textContent = hoursOf(total).toFixed(1);
+                if (unitEl) unitEl.textContent = '小时';
+            }
+        }
 
         const noteEl = $('#weekSessions');
-        if (noteEl) noteEl.textContent = '共 ' + sessions + ' 次启动';
+        if (noteEl) {
+            noteEl.textContent = '共 ' + sessions + ' 次启动';
+            // 次数只算真的进到游戏里的：启动失败（闪退）不该让这个数字变多
+            noteEl.title = sessions > 0
+                ? '只算真正进入游戏的启动，不到 ' + minSeconds + ' 秒就退出的不计'
+                : '这一周还没有成功进入过游戏（不到 ' + minSeconds + ' 秒就退出的启动不计数）';
+        }
 
         const deltaEl = $('#weekDelta');
         if (deltaEl) {
@@ -351,11 +407,14 @@
         chart.innerHTML = '';
         for (let index = 0; index < 7; index += 1) {
             const seconds = Number(days[index]) || 0;
+            const count = Number(daySessions[index]) || 0;
             const ratio = seconds > 0 ? Math.max(0.08, seconds / max) : 0.03;
 
             const bar = document.createElement('span');
             bar.style.setProperty('--h', Math.round(ratio * 100) + '%');
-            bar.title = '周' + WEEK_LABELS[index] + ' ' + hoursOf(seconds).toFixed(1) + ' 小时';
+            // 每天几次启动也写进 tooltip：柱子高度是时长，次数是另一件事
+            bar.title = '周' + WEEK_LABELS[index] + ' ' + spanText(seconds) +
+                (count > 0 ? ' · ' + count + ' 次启动' : '');
             if (index === today) bar.classList.add('is-today');
             chart.appendChild(bar);
         }
@@ -366,8 +425,10 @@
         if (!hostMod || typeof hostMod.request !== 'function' || !hostMod.hasHost()) {
             renderWeek({
                 days: [3240, 5400, 3600, 7200, 7920, 11520, 6480],
+                daySessions: [1, 2, 1, 2, 2, 3, 2],
                 totalSeconds: 45360,
-                sessions: 7,
+                sessions: 11,
+                minSeconds: 30,
                 lastWeekSeconds: 38400,
                 comparedSeconds: 38440,
                 comparedDays: 7,

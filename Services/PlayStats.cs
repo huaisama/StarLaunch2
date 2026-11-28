@@ -7,10 +7,19 @@
 
    文件：配置目录里的 playtime.json（和 StarLaunch.config.json 同目录）
      { version: 1, sessions: [ { dir, version, name, start, seconds } ] }
-   start 是 Unix 毫秒，seconds 为 0 表示「还在跑」——启动器被关掉也丢不了
-   这次记录，下次启动时会丢掉这条（0 秒本来也不该算进统计）。
+   start 是 Unix 毫秒，seconds 为 0 表示「还在跑」。
 
-   只保留最近 400 条，文件不会无限长。
+   「一次启动」的计数口径（主页那句「共 N 次启动」和 7 根柱子用的是同一个）：
+   · 时长必须到 MinSeconds（30 秒）才算数。Java 起来了但游戏没进得去（闪退、
+     JVM 参数不认、Java 版本不对、内存不够）几秒就退出的那种一律撤掉记录：
+     那是「启动失败」，不是「进入游戏一次」。
+   · 游戏跑着的时候 GameLauncher 每分钟调一次 CheckpointSession() 落盘，
+     所以关掉启动器（或者启动器被结束掉）也不至于把这一次变成 0 秒然后丢掉。
+   · 关掉启动器后游戏还在跑的那条记录会停在最后一次检查点：次数算上、时长偏短。
+     48 小时都收不了尾的 0 秒记录直接当垃圾清掉。
+
+   只保留最近 400 条，文件不会无限长。超上限时先清「没时长」的孤儿记录，
+   不能让它们把真实游戏记录挤出去（以前按条数一刀切，攒够 400 条就开始丢真数据）。
    =====================================================================*/
 using System;
 using System.Collections.Generic;
@@ -56,9 +65,15 @@ namespace StarLaunch.Services
         /// <summary>7 天的秒数，下标 0 = 周一。</summary>
         public long[] Days { get; } = new long[7];
 
+        /// <summary>7 天里每天「进入游戏」的次数，下标 0 = 周一；和 Days 同一口径。</summary>
+        public int[] DaySessions { get; } = new int[7];
+
         public long TotalSeconds { get; set; }
 
-        /// <summary>本周启动次数。</summary>
+        /// <summary>
+        /// 本周「进入游戏」的次数。只算时长到 <see cref="PlayStats.MinSessionSeconds"/> 的会话：
+        /// 进程起来 1 秒就闪退的那次是启动失败，不该被数成一次启动。
+        /// </summary>
         public int Sessions { get; set; }
 
         /// <summary>
@@ -98,8 +113,10 @@ namespace StarLaunch.Services
             return new Dictionary<string, object?>
             {
                 ["days"] = Days,
+                ["daySessions"] = DaySessions,
                 ["totalSeconds"] = TotalSeconds,
                 ["sessions"] = Sessions,
+                ["minSeconds"] = PlayStats.MinSessionSeconds,
                 ["lastWeekSeconds"] = LastWeekSeconds,
                 ["comparedSeconds"] = ComparedSeconds,
                 ["comparedDays"] = ComparedDays,
@@ -110,11 +127,17 @@ namespace StarLaunch.Services
 
     internal static class PlayStats
     {
-        /// <summary>太短的会话不算（点了启动又立刻关掉，不该出现在柱状图里）。</summary>
+        /// <summary>太短的会话不算「进入游戏」：点了启动就闪退、又或者点错了立刻关掉。</summary>
         private const long MinSeconds = 30;
+
+        /// <summary>「一次启动」的时长门槛（秒），给宿主写日志和网页解释口径用。</summary>
+        public static long MinSessionSeconds => MinSeconds;
 
         /// <summary>保留的会话条数上限。</summary>
         private const int MaxSessions = 400;
+
+        /// <summary>未收尾（0 秒）的会话最多留这么久；超过它还能等到的只剩孤儿记录。</summary>
+        private const int MaxOpenHours = 48;
 
         private static readonly object Gate = new object();
         private static readonly JsonSerializerOptions SerializerOptions = new JsonSerializerOptions
@@ -130,7 +153,8 @@ namespace StarLaunch.Services
 
         /// <summary>
         /// 游戏进程起来了：先落一条 0 秒的记录。
-        /// 万一启动器先被关掉，这条记录还在（下次统计时 0 秒会被忽略）。
+        /// 万一启动器先被关掉，这条记录还在（0 秒不会被算成一次启动）。
+        /// 游戏真的跑起来之后由 <see cref="CheckpointSession"/> 把时长补上。
         /// </summary>
         public static void BeginSession(string dir, string versionId, string name, DateTimeOffset startedAt)
         {
@@ -149,7 +173,47 @@ namespace StarLaunch.Services
             }
         }
 
-        /// <summary>游戏退出了：把这条记录补上真实时长。</summary>
+        /// <summary>
+        /// 游戏还在跑的时候（GameLauncher 每分钟调一次）把已玩时长落盘。
+        /// 这样「启动器关了 / 启动器被结束掉，游戏还在后台跑」不会把这次会话丢成 0 秒：
+        /// 记录里已经有时长，下次统计照样算进「共 N 次启动」和柱状图。
+        /// </summary>
+        public static void CheckpointSession(string dir, string versionId, DateTimeOffset startedAt, TimeSpan elapsed)
+        {
+            long start = startedAt.ToUnixTimeMilliseconds();
+            long seconds = (long)Math.Round(Math.Max(0, elapsed.TotalSeconds));
+
+            lock (Gate)
+            {
+                var file = Load();
+                PlaySession? target = FindSession(file, start, versionId);
+
+                if (target == null)
+                {
+                    if (seconds < MinSeconds) return;
+                    target = new PlaySession
+                    {
+                        Dir = GameDirs.NormalizePath(dir),
+                        Version = versionId ?? string.Empty,
+                        Name = versionId ?? string.Empty,
+                        Start = start,
+                        Seconds = seconds
+                    };
+                    file.Sessions.Add(target);
+                    Save(file);
+                    return;
+                }
+
+                // 没到门槛先维持现状（退出时由 EndSession 决定这条留不留），
+                // 也别回退：检查点是往前走的时间，值只能变大。
+                if (seconds < MinSeconds || seconds < target.Seconds) return;
+
+                target.Seconds = seconds;
+                Save(file);
+            }
+        }
+
+        /// <summary>游戏退出了：把这条记录补上真实时长；没到门槛的直接撤掉。</summary>
         public static void EndSession(string dir, string versionId, DateTimeOffset startedAt, TimeSpan duration)
         {
             long start = startedAt.ToUnixTimeMilliseconds();
@@ -159,15 +223,7 @@ namespace StarLaunch.Services
             lock (Gate)
             {
                 var file = Load();
-                PlaySession? target = null;
-                for (int index = file.Sessions.Count - 1; index >= 0; index -= 1)
-                {
-                    var item = file.Sessions[index];
-                    if (item.Start != start) continue;
-                    if (!string.Equals(item.Version, versionId, StringComparison.OrdinalIgnoreCase)) continue;
-                    target = item;
-                    break;
-                }
+                PlaySession? target = FindSession(file, start, versionId);
 
                 if (target == null)
                 {
@@ -181,6 +237,12 @@ namespace StarLaunch.Services
                         Seconds = seconds
                     });
                 }
+                else if (seconds < MinSeconds)
+                {
+                    // BeginSession 在进程起来时就写了这条。秒数不到门槛说明游戏没进去
+                    // （闪退 / JVM 参数不认 / 内存不够），直接撤掉 —— 这是启动失败，不是一次进入游戏。
+                    file.Sessions.Remove(target);
+                }
                 else
                 {
                     target.Seconds = seconds;
@@ -188,6 +250,19 @@ namespace StarLaunch.Services
 
                 Save(file);
             }
+        }
+
+        /// <summary>按「开始时间 + 版本」找回这一轮的记录（从新往旧找，同一毫秒也分得开）。</summary>
+        private static PlaySession? FindSession(PlayStatsFile file, long start, string? versionId)
+        {
+            for (int index = file.Sessions.Count - 1; index >= 0; index -= 1)
+            {
+                var item = file.Sessions[index];
+                if (item.Start != start) continue;
+                if (!string.Equals(item.Version, versionId, StringComparison.OrdinalIgnoreCase)) continue;
+                return item;
+            }
+            return null;
         }
 
         /// <summary>本周（周一起）每天的时长。</summary>
@@ -214,7 +289,10 @@ namespace StarLaunch.Services
             {
                 foreach (var session in Load().Sessions)
                 {
-                    if (session.Seconds <= 0) continue;
+                    // 计时门槛就是「有没有真的进到游戏里」：不到门槛的那几条
+                    // （Java 起来 1 秒就退出、点错了立刻关掉）不算启动次数，
+                    // 也不算时长 —— 否则「共 N 次启动」会越点越多。
+                    if (session.Seconds < MinSeconds) continue;
 
                     DateTime local;
                     try
@@ -229,7 +307,11 @@ namespace StarLaunch.Services
                     if (local >= monday && local < nextMonday)
                     {
                         int day = (local.Date - monday).Days;
-                        if (day >= 0 && day < 7) summary.Days[day] += session.Seconds;
+                        if (day >= 0 && day < 7)
+                        {
+                            summary.Days[day] += session.Seconds;
+                            summary.DaySessions[day] += 1;
+                        }
                         summary.TotalSeconds += session.Seconds;
                         summary.Sessions += 1;
                     }
@@ -306,6 +388,7 @@ namespace StarLaunch.Services
                     File.ReadAllText(FilePath), SerializerOptions);
                 if (file == null) return new PlayStatsFile();
                 if (file.Sessions == null) file.Sessions = new List<PlaySession>();
+                PruneOpen(file);
                 return file;
             }
             catch (Exception)
@@ -315,14 +398,48 @@ namespace StarLaunch.Services
             }
         }
 
+        /// <summary>
+        /// 清掉「永远等不到收尾」的 0 秒会话：启动器被结束掉、游戏还在后台跑着时，
+        /// BeginSession 写的那条记录再也没人去补时长。留 48 小时是给「游戏一直挂着」
+        /// 的余量，再久的多半是崩溃留下的垃圾。有检查点的记录（Seconds &gt; 0）不会被清。
+        /// </summary>
+        private static void PruneOpen(PlayStatsFile file)
+        {
+            long cutOff = DateTimeOffset.Now.AddHours(-MaxOpenHours).ToUnixTimeMilliseconds();
+            file.Sessions.RemoveAll(item => item.Seconds <= 0 && item.Start < cutOff);
+        }
+
+        /// <summary>
+        /// 超过上限时先删「没时长」的孤儿记录（它们对统计没有任何贡献），
+        /// 再删最旧的已结束会话；最后一条可能是正在跑的游戏，永远留着。
+        /// 以前按条数一刀切，0 秒记录攒到 400 条后真实的游戏记录就开始被挤掉。
+        /// </summary>
+        private static void Trim(PlayStatsFile file)
+        {
+            int excess = file.Sessions.Count - MaxSessions;
+            if (excess <= 0) return;
+
+            for (int index = 0; index < file.Sessions.Count - 1 && excess > 0; )
+            {
+                if (file.Sessions[index].Seconds > 0)
+                {
+                    index += 1;
+                    continue;
+                }
+                file.Sessions.RemoveAt(index);
+                excess -= 1;
+            }
+
+            if (excess <= 0) return;
+            int removable = Math.Min(excess, file.Sessions.Count - 1);
+            if (removable > 0) file.Sessions.RemoveRange(0, removable);
+        }
+
         private static void Save(PlayStatsFile file)
         {
             try
             {
-                if (file.Sessions.Count > MaxSessions)
-                {
-                    file.Sessions.RemoveRange(0, file.Sessions.Count - MaxSessions);
-                }
+                Trim(file);
 
                 string folder = Path.GetDirectoryName(FilePath) ?? LauncherConfigStore.Folder;
                 Directory.CreateDirectory(folder);

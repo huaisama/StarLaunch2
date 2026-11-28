@@ -130,6 +130,12 @@ namespace StarLaunch.Services
 
     internal static class GameLauncher
     {
+        /// <summary>
+        /// 游戏跑着的时候多久把已玩时长落一次盘。
+        /// 1 分钟一次：关掉启动器后最多丢 1 分钟，换来的是「这次启动」不会变成 0 秒记录。
+        /// </summary>
+        private static readonly TimeSpan CheckpointInterval = TimeSpan.FromMinutes(1);
+
         /// <summary>准备并启动游戏。返回时进程已经在跑；出错抛 HttpError（消息可直接显示）。</summary>
         public static async Task<LaunchRun> LaunchAsync(
             LaunchRequest request, ILaunchReporter reporter, CancellationToken token)
@@ -272,6 +278,8 @@ namespace StarLaunch.Services
             {
                 run.EarlyExitReported = true;
                 ReportGameLog(run, earlyExit, reporter);
+                // 统计口径也在这里说清楚：这一次没进到游戏里，不算「进入游戏一次」
+                reporter.Log("· 这次没能进到游戏里，不计入「本周游戏」的启动次数");
                 throw new HttpError(
                     "Java 进程刚启动就退出了（退出码 " + earlyExit + "）。\n\n" +
                     "常见原因：JVM 参数这台 Java 不支持、Java 大版本和游戏对不上、" +
@@ -1530,9 +1538,49 @@ namespace StarLaunch.Services
 
             _ = Task.Run(async () =>
             {
+                Task exitTask;
                 try
                 {
-                    await process.WaitForExitAsync().ConfigureAwait(false);
+                    exitTask = process.WaitForExitAsync();
+                }
+                catch (Exception)
+                {
+                    // 进程对象已经被释放：按「已经退出」处理，别让下面的循环空等
+                    exitTask = Task.CompletedTask;
+                }
+
+                /* 游戏跑着的时候每分钟把已玩时长落一次盘（见 PlayStats.CheckpointSession）。
+                   启动器被关掉 / 被结束掉之后游戏还在后台跑，这时候不会有人来补时长；
+                   有了检查点，这次会话已经带着时长躺在 playtime.json 里，
+                   「共 N 次启动」不会因为关过启动器就少算一次。
+                   WhenAny + Delay 而不是 Delay 循环：游戏一退出就立刻往下走，
+                   不能让退出回执被这 60 秒拖住。 */
+                while (!exitTask.IsCompleted)
+                {
+                    try
+                    {
+                        await Task.WhenAny(exitTask, Task.Delay(CheckpointInterval)).ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                        break;
+                    }
+
+                    if (exitTask.IsCompleted) break;
+                    try
+                    {
+                        PlayStats.CheckpointSession(
+                            run.GameDir, run.VersionId, run.StartedAt, DateTimeOffset.Now - run.StartedAt);
+                    }
+                    catch (Exception)
+                    {
+                        // 统计写不进去不影响游戏
+                    }
+                }
+
+                try
+                {
+                    await exitTask.ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -1558,8 +1606,14 @@ namespace StarLaunch.Services
                     return;
                 }
 
+                // 统计口径写进日志：不到门槛的那次已经让 EndSession 撤掉了，
+                // 用户看到「共 N 次启动」没涨时不用猜为什么
+                long seconds = (long)elapsed.TotalSeconds;
+                string countNote = seconds < PlayStats.MinSessionSeconds
+                    ? "（不到 " + PlayStats.MinSessionSeconds + " 秒，不计入「本周游戏」的启动次数）"
+                    : string.Empty;
                 reporter.Log("· 游戏已退出（退出码 " + exitCode + "，本次 " +
-                    PlayStats.FormatDuration((long)elapsed.TotalSeconds) + "）");
+                    PlayStats.FormatDuration(seconds) + "）" + countNote);
                 ReportEarlyCrash(run, exitCode, elapsed, reporter);
                 ReportGameLog(run, exitCode, reporter);
                 (reporter as ILaunchExitReporter)?.Exited(run, exitCode, elapsed);

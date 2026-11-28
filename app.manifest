@@ -2,31 +2,38 @@
 <!--=====================================================================
     StarLaunch · 应用程序清单
     =====================================================================
-    这里决定「双击 exe 之后以什么身份运行」。当前是默认管理员：
-    requestedExecutionLevel = requireAdministrator，每次启动都由 UAC
-    接管，进程拿到的是完整管理员令牌。
+    这里决定「双击 exe 之后以什么身份运行」。现在是普通权限：
+    requestedExecutionLevel = asInvoker，双击不会弹 UAC。
 
-    改这一行之前要知道的两件事：
-      · 提权进程不能再驱动资源管理器（Windows 的限制），所以
-        Services\ShellLaunch.cs 里打开文件夹优先走 SHParseDisplayName，
-        最后那条 explorer.exe 的路在提权时会被跳过。
-      · WebView2 的运行时进程永远跑在普通权限下。在开了「管理员保护」
-        （Administrator Protection，26xxx 之后的内测版才有的功能）的系统
-        上，提权后的用户和普通用户不是同一个，网页内核可能因为读不到
-        用户数据目录而初始化失败。MainWindow 里对此有一条「以普通权限
-        重启」的自救援，见 Services\Elevation.cs。
+    为什么不再默认提权（2026-11-27 改）：
+      · 绝大多数功能都不需要管理员 —— 扫描版本、下载、启动 Java、读写游戏目录
+        都在用户自己的目录里，普通权限完全够用；
+      · 提权进程不能驱动资源管理器，打开文件夹得绕 SHParseDisplayName，
+        explorer.exe 那条路会被跳过（见 Services\ShellLaunch.cs）；
+      · WebView2 的内核进程永远跑在普通权限下。在开了「管理员保护」
+        （Administrator Protection）的系统上，提权后的用户和普通用户不是同一个，
+        网页内核可能读不到用户数据目录而初始化失败（白屏 / 无法初始化内嵌浏览器）。
 
-    想临时改回普通权限调试：把下面那行换成 level="asInvoker" 即可。
+    那谁还需要提权：
+      · 内存优化里「清待机列表 / 限制系统文件缓存」两步要 SeProfileSingleProcess
+        与 SeIncreaseQuota，普通权限拿不到；其余步骤（压空闲进程工作集）照常跑。
+        明细里会写明「当前不是管理员权限」，界面给了一个「以管理员身份重启」的
+        出口（Services\Elevation.cs → RestartElevated）。
+      · 装在 Program Files 这类受保护目录时，配置会自动退到
+        %LOCALAPPDATA%\StarLaunch（见 LauncherConfigStore.ResolvePath），
+        不需要靠提权去写自己的安装目录。
+
+    想改回默认管理员：把下面那行换成 level="requireAdministrator"。
     =====================================================================-->
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
 
   <assemblyIdentity version="1.0.0.0" name="StarLaunch.app" />
 
-  <!-- 默认管理员权限 -->
+  <!-- 普通权限运行；需要管理员的操作由界面按需触发 UAC -->
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false" />
+        <requestedExecutionLevel level="asInvoker" uiAccess="false" />
       </requestedPrivileges>
     </security>
   </trustInfo>

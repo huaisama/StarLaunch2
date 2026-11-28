@@ -45,6 +45,8 @@
         blur: 18,
         glow: 18,
         performance: false,
+        // 极简模式：只影响布局（主视觉 / 公告 / 周报 / 导航文字），不碰颜色
+        minimal: false,
         wallpaper: null,
         wallpaperName: '',
         wallpaperFolder: '',
@@ -130,6 +132,7 @@
                         if (Number.isFinite(saved[key])) state[key] = saved[key];
                     });
                     state.performance = saved.performance === true;
+                    state.minimal = saved.minimal === true;
 
                     if (typeof saved.wallpaper === 'string' && saved.wallpaper.indexOf('/wallpapers/') === 0) {
                         state.wallpaper = saved.wallpaper;
@@ -167,6 +170,7 @@
                 blur: state.blur,
                 glow: state.glow,
                 performance: state.performance,
+                minimal: state.minimal,
                 wallpaper: state.wallpaper,
                 wallpaperName: state.wallpaperName,
                 wallpaperMode: state.wallpaperMode,
@@ -321,6 +325,21 @@
         set('--glow', String(state.glow / 100));
         set('--shadow-rgb', isDark ? '0, 0, 0' : '24, 22, 40');
         root.dataset.performance = state.performance ? 'on' : 'off';
+        applyChromeFlags();
+    }
+
+    /**
+     * 极简模式：只写一个 <html data-minimal>，具体收掉什么全交给
+     * css/18-minimal.css（主视觉、公告、周报、导航文字、间距）。
+     *
+     * 和「性能模式」分工不同：性能模式省 GPU（模糊 / 泛光 / 背景动画），
+     * 极简模式省视线（装饰和面板）。颜色、壁纸、动效都还在，两个可以一起开。
+     * 每次 render / 材质更新都会走一遍，值没变就不碰 DOM。
+     */
+    function applyChromeFlags() {
+        const root = document.documentElement;
+        const value = state.minimal ? 'on' : 'off';
+        if (root.dataset.minimal !== value) root.dataset.minimal = value;
     }
 
     function applyTokens() {
@@ -835,6 +854,12 @@
             state.performance = next.performance;
             materialChanged = true;
         }
+        // 极简模式只管布局：不需要重算色板、也不走换色过渡
+        let minimalChanged = false;
+        if (typeof next.minimal === 'boolean' && next.minimal !== state.minimal) {
+            state.minimal = next.minimal;
+            minimalChanged = true;
+        }
         if (next.wallpaperMode && ['random', 'sequence'].indexOf(next.wallpaperMode) !== -1) {
             state.wallpaperMode = next.wallpaperMode;
             wallpaperPrefsChanged = true;
@@ -855,6 +880,9 @@
             if (painted && opts.silent !== true) beginFade();
             if (currentTokens) applyMaterialVars(currentTokens.isDark, currentTokens.roles);
             else render();
+        } else if (minimalChanged) {
+            // 极简模式跟颜色无关：只翻一个 data 属性，别把整套色板重算一遍
+            applyChromeFlags();
         }
         if (wallpaperPrefsChanged) {
             scheduleRotation();

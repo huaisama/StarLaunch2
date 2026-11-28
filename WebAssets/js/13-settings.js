@@ -490,8 +490,91 @@
                     const btn = findSwitch(item.label);
                     if (btn) btn.setAttribute('aria-checked', String(settings[item.key] === true));
                 });
+                applyElevationState(settings.elevated === true);
             })
             .catch(() => { });
+    }
+
+    /* -----------------------------------------------------------------
+       运行权限：默认普通权限，需要时提权
+       -----------------------------------------------------------------
+       exe 清单是 asInvoker，双击不弹 UAC。只有内存优化里「清待机列表 /
+       限制系统文件缓存」这类内核调用真需要管理员，所以这里做成一颗按需
+       重启的按钮：普通权限时写「以管理员身份重启」，已经是管理员时写
+       「改回普通权限运行」。
+       ----------------------------------------------------------------- */
+    let elevatedNow = false;
+
+    function applyElevationState(elevated) {
+        elevatedNow = elevated === true;
+
+        const chip = $('#elevationChip');
+        if (chip) {
+            chip.classList.toggle('chip-ok', !elevatedNow);
+            chip.classList.toggle('chip-plain', elevatedNow);
+            chip.title = elevatedNow ? '当前以管理员身份运行' : '当前以普通权限运行';
+        }
+        const chipText = $('#elevationChipText');
+        if (chipText) chipText.textContent = elevatedNow ? '管理员' : '普通权限';
+
+        const note = $('#elevationNote');
+        if (note) {
+            note.textContent = elevatedNow
+                ? '已提权：打开文件夹可能被系统拦下，不需要时建议改回普通权限'
+                : '普通权限运行，只有需要管理员时才提权';
+        }
+
+        const btn = $('#elevationBtn');
+        if (btn) {
+            btn.textContent = elevatedNow ? '改回普通权限' : '以管理员身份重启';
+            btn.disabled = false;
+        }
+    }
+
+    /** 发一次「重启成另一种权限」的请求；宿主同意后会自己退出，界面先给出提示。 */
+    function requestElevationChange(toAdmin) {
+        const btn = $('#elevationBtn');
+        if (btn) btn.disabled = true;
+        if (!hasHost()) {
+            toast('要在启动器里才能切换运行权限', 'i-info');
+            if (btn) btn.disabled = false;
+            return;
+        }
+        hostMod.hostPost({ type: toAdmin ? 'restart-as-admin' : 'restart-as-user' });
+        toast(toAdmin ? '正在请求管理员权限（会弹 UAC）…' : '正在以普通权限重启…', 'i-refresh');
+    }
+
+    function bindElevation() {
+        const btn = $('#elevationBtn');
+        if (btn) {
+            btn.addEventListener('click', () => requestElevationChange(!elevatedNow));
+        }
+
+        if (!hasHost()) {
+            // 浏览器预览里没有权限概念：把这一行收起来，别给假承诺
+            const row = btn ? btn.closest('.set-row') : null;
+            if (row) row.hidden = true;
+            return;
+        }
+
+        // 当前身份由 bindHostSwitches() 那次 host-settings 请求顺手带回来，不用再问一遍
+
+        const webview = window.chrome && window.chrome.webview;
+        if (!webview || typeof webview.addEventListener !== 'function') return;
+        webview.addEventListener('message', (event) => {
+            let data = event.data;
+            if (typeof data === 'string') {
+                try { data = JSON.parse(data); } catch (err) { return; }
+            }
+            if (!data || data.type !== 'restart-result') return;
+            if (data.ok) {
+                toast('重启中，稍等一下…', 'i-refresh');
+                return;
+            }
+            toast(data.error || '切换运行权限失败', 'i-info');
+            const button = $('#elevationBtn');
+            if (button) button.disabled = false;
+        });
     }
 
     /* -----------------------------------------------------------------
@@ -544,7 +627,7 @@
         window.StarTheme.update({
             seed: '#7c6ce6', variant: 'tonalSpot', mode: 'auto', contrast: 0,
             roles: { accent: 'primary', selected: 'primary', hero: 'primary' },
-            glass: 55, blur: 18, glow: 18, performance: false
+            glass: 55, blur: 18, glow: 18, performance: false, minimal: false
         });
         renderPalette();
         renderWallpaperUI();
@@ -601,11 +684,35 @@
     }
 
     /* -----------------------------------------------------------------
+       极简模式
+       -----------------------------------------------------------------
+       少装饰、少面板：主视觉 / 公告 / 周报 / 导航文字收掉，只留「实例 + 启动」。
+       它不碰颜色和模糊，所以和性能模式可以同时开，也各自独立持久化
+       （实际的值存在 theme 的 state.minimal 里，#data-minimal 落到 <html> 上）。
+
+       force 传 true / false 可以指定目标状态；不传就是切换。
+       键盘快捷键（Ctrl+Shift+M）和标题栏按钮都走这里。
+       ----------------------------------------------------------------- */
+    function toggleMinimal(force) {
+        const theme = window.StarTheme;
+        if (!theme) return false;
+        const next = typeof force === 'boolean' ? force : !theme.state.minimal;
+        theme.update({ minimal: next });
+
+        // 导航宽度变了，选中滑块要重新量一次位置（直接量，不走过渡更自然）
+        const uiMod = SL.core.mod('ui');
+        if (uiMod && typeof uiMod.syncRailGlide === 'function') uiMod.syncRailGlide();
+
+        toast(next ? '极简模式已开启：只留实例与启动' : '极简模式已关闭', 'i-compact');
+        return next;
+    }
+
+    /* -----------------------------------------------------------------
        事件绑定总入口
        ----------------------------------------------------------------- */
     function bindSettings() {
         /* 通用开关：先跳过宿主开关和版本设置浮层里的开关 */
-        $$('.switch:not(.iset-switch):not(#perfSwitch):not(#wpRotateSwitch)').forEach((btn) => {
+        $$('.switch:not(.iset-switch):not(#perfSwitch):not(#wpRotateSwitch):not(#minimalSwitch)').forEach((btn) => {
             btn.addEventListener('click', () => {
                 if (btn.dataset.hostSwitch) return;
                 const next = btn.getAttribute('aria-checked') !== 'true';
@@ -626,6 +733,12 @@
             });
         }
 
+        /* 极简模式：设置页开关 + 标题栏快捷按钮，两处走同一个入口 */
+        const minimalSwitch = $('#minimalSwitch');
+        if (minimalSwitch) minimalSwitch.addEventListener('click', () => toggleMinimal());
+        const tbMinimal = $('#tbMinimal');
+        if (tbMinimal) tbMinimal.addEventListener('click', () => toggleMinimal());
+
         /* 外观滑杆 */
         bindAppearanceRange('#glassRange', 'glass', (v) => v + '%');
         bindAppearanceRange('#blurRange', 'blur', (v) => v + ' px');
@@ -636,6 +749,7 @@
         syncLaunchControls();
         bindLaunchSettings();
         bindHostSwitches();
+        bindElevation();
         bindWindowStyle();
 
         /* 并发数 */
@@ -739,11 +853,18 @@
             });
         }
 
-        /* 自定义源色 */
+        /* 自定义源色
+           -----------------------------------------------------------------
+           type=color 的 input 事件在拖动色环时一秒能来几十次，而每次都走
+           一整套 HCT → Scheme → 105 个 CSS 变量，代价太大了。
+           走 appearance 那边已经有的 queueThemeUpdate（rAF 合并、silent、
+           不落盘），一帧最多重算一次；松手（change）时才真正渲染色板并提示。 */
         const seedPick = $('#seedPick');
         if (seedPick) {
-            seedPick.addEventListener('input', () => window.StarTheme.update({ seed: seedPick.value }, { silent: true }));
+            const queueThemeUpdate = (...args) => appearanceMod.queueThemeUpdate(...args);
+            seedPick.addEventListener('input', () => queueThemeUpdate({ seed: seedPick.value }));
             seedPick.addEventListener('change', () => {
+                window.StarTheme.update({ seed: seedPick.value });
                 renderPalette();
                 toast('源色已更新为 ' + seedPick.value.toUpperCase(), 'i-palette');
             });
@@ -755,7 +876,8 @@
 
     SL.settings = Object.assign(SL.settings || {}, {
         launchAllocatedMem, paintLaunchMemory, bindLaunchSettings, bindSettings, setSettingsTab,
-        refreshMemoryStatus, applyMemoryStatus, memoryStatus, refreshJavaList, renderJavaList, resetToDefaults
+        refreshMemoryStatus, applyMemoryStatus, memoryStatus, refreshJavaList, renderJavaList, resetToDefaults,
+        toggleMinimal
     });
 
     // 19-instance.js 的内存条要读这两个值；用 getter 才会跟着实时读数变

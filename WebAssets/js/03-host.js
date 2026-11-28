@@ -147,8 +147,8 @@
 
         const message = (data.error || '系统没有给出原因') + (data.path ? '\n\n' + data.path : '');
 
-        // 提权状态下打不开文件夹：Windows 不允许提权进程驱动资源管理器，这不是权限不够，
-        // 而是权限太够。给一个「以普通权限重启」的出口，比只显示原因有用。
+        // 手动以管理员身份运行时打不开文件夹：Windows 不允许提权进程驱动资源管理器，
+        // 这不是权限不够，而是权限太够。给一个「以普通权限重启」的出口，比只显示原因有用。
         if (data.elevated === true && typeof uiMod.dialog === 'function') {
             if (noticeOpen) {
                 toast('打不开这个位置：' + message, 'i-info');
@@ -261,7 +261,8 @@
             else if (data.type === 'update-available') onUpdateAvailable(data);
             else if (data.type === 'host-error') onHostError(data);
             else if (data.type === 'restart-result' && !data.ok) {
-                notice('没能以普通权限重启', data.error || '系统没有给出原因');
+                // 提权（UAC 被取消）和降权走的是同一条回执，别把话说死成「降权失败」
+                notice('没能切换运行权限', data.error || '系统没有给出原因');
             }
         });
     }

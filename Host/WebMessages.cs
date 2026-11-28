@@ -160,6 +160,13 @@ namespace StarLaunch
                     return;
                 }
 
+                // 反过来：需要管理员的操作（内存优化的待机列表清理等）在这里按需提权
+                if (type.GetString() == "restart-as-admin")
+                {
+                    RestartAsAdmin();
+                    return;
+                }
+
                 if (type.GetString() != "window-control" ||
                     !root.TryGetProperty("action", out var actionElement))
                 {
@@ -278,12 +285,38 @@ namespace StarLaunch
         }
 
         /// <summary>
-        /// 以普通权限重启（默认管理员权限下的逃生门）：新实例起来后关掉当前窗口。
+        /// 以普通权限重启（用户手动以管理员身份运行时的逃生门）：新实例起来后关掉当前窗口。
         /// 先回包再退出，让网页有机会把「正在重启」画出来。
         /// </summary>
         private async void RestartAsStandardUser()
         {
             ElevationResult result = Elevation.RestartAsStandardUser();
+
+            PostPageMessage("restart-result", new Dictionary<string, object?>
+            {
+                ["ok"] = result.Ok,
+                ["error"] = result.Error
+            });
+
+            if (!result.Ok) return;
+
+            await System.Threading.Tasks.Task.Delay(400);
+            Close();
+        }
+
+        /// <summary>
+        /// 以管理员身份重启（按需提权的主入口）：系统弹一次 UAC，同意后新实例接管。
+        /// 默认是普通权限，只有内存优化里清待机列表 / 限制文件缓存这类内核调用
+        /// 真需要管理员，所以做成「用到才问」，而不是每次启动都背一个 UAC。
+        ///
+        /// ShellExecuteEx 会一直阻塞到用户在 UAC 上点了「是」或「否」，
+        /// 所以放到线程池上等，别让 WPF 的界面线程跟着僵住（虽然那时屏幕本来就被压暗了）。
+        /// </summary>
+        private async void RestartAsAdmin()
+        {
+            ElevationResult result = await System.Threading.Tasks.Task
+                .Run(Elevation.RestartElevated)
+                .ConfigureAwait(true);
 
             PostPageMessage("restart-result", new Dictionary<string, object?>
             {

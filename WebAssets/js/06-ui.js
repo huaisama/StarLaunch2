@@ -271,11 +271,50 @@
 
     /* 事件绑定 */
     function bindIdle() {
-        /* 后台时暂停装饰动画 */
+        const root = document.documentElement;
+
+        /* 10 秒没有输入就把装饰动画停掉。
+           氛围光一直在缓慢漂移，导航栏 / 提示浮层的 backdrop-filter 就得跟着
+           每帧重新采样背景，这是整台机器上最常驻的一笔合成开销（笔记本尤其明显）。
+           动画本身 46 秒才走完一圈，停住基本看不出来；鼠标一动立刻恢复。 */
+        const IDLE_MS = 10000;
+        let idleTimer = 0;
+        let lastArm = 0;
+
+        const sleep = () => {
+            idleTimer = 0;
+            if (!document.hidden) root.classList.add('is-idle');
+        };
+
+        const arm = () => {
+            global.clearTimeout(idleTimer);
+            idleTimer = global.setTimeout(sleep, IDLE_MS);
+        };
+
+        const wake = () => {
+            const now = Date.now();
+            // 指针一直在动的时候别每个事件都 clearTimeout/setTimeout 一次
+            if (!root.classList.contains('is-idle') && now - lastArm < 1200) return;
+            lastArm = now;
+            root.classList.remove('is-idle');
+            arm();
+        };
+
+        /* 后台时暂停装饰动画（隐藏时 JS 定时器也会被节流，这里直接挂上） */
         document.addEventListener('visibilitychange', () => {
-            document.documentElement.classList.toggle('is-idle', document.hidden);
+            if (document.hidden) {
+                global.clearTimeout(idleTimer);
+                idleTimer = 0;
+                root.classList.add('is-idle');
+            } else {
+                wake();
+            }
         });
 
+        ['pointerdown', 'pointermove', 'keydown', 'wheel', 'focus', 'scroll'].forEach((type) => {
+            global.addEventListener(type, wake, { passive: true, capture: true });
+        });
+        wake();
     }
 
     /* 事件绑定 */
@@ -301,6 +340,16 @@
                 return;
             }
             closePopovers();
+        });
+
+        /* Ctrl+Shift+M：极简模式开关。和标题栏按钮、设置页开关同一个入口，
+           不用先去设置页翻。输入框里也照常生效（它不改内容，只是换布局）。 */
+        document.addEventListener('keydown', (event) => {
+            if (!event.ctrlKey || !event.shiftKey || event.altKey) return;
+            if ((event.key || '').toLowerCase() !== 'm') return;
+            event.preventDefault();
+            const settingsMod = SL.core.mod('settings');
+            if (typeof settingsMod.toggleMinimal === 'function') settingsMod.toggleMinimal();
         });
     }
 
@@ -344,6 +393,12 @@
         let frame = 0;
         let px = 0;
         let py = 0;
+        let box = null;
+
+        /* 主视觉的盒模型只在指针进出的那一下量一次：
+           pointermove 里读 getBoundingClientRect 会和上一帧刚写的 --px/--py
+           挤在同一帧里，每次移动都强制一次同步布局（高刷鼠标尤其明显）。 */
+        const measure = () => { box = art.getBoundingClientRect(); };
 
         const paint = () => {
             frame = 0;
@@ -352,8 +407,10 @@
         };
 
         const move = (event) => {
-            const box = art.getBoundingClientRect();
-            if (!box.width || !box.height) return;
+            if (!box || !box.width || !box.height) {
+                measure();
+                if (!box || !box.width || !box.height) return;
+            }
             px = Math.max(-1, Math.min(1, ((event.clientX - box.left) / box.width) * 2 - 1));
             py = Math.max(-1, Math.min(1, ((event.clientY - box.top) / box.height) * 2 - 1));
             if (!frame) frame = global.requestAnimationFrame(paint);
@@ -362,9 +419,12 @@
         const rest = () => {
             px = 0;
             py = 0;
+            box = null;
             if (!frame) frame = global.requestAnimationFrame(paint);
         };
 
+        global.addEventListener('resize', () => { box = null; });
+        art.addEventListener('pointerenter', measure);
         art.addEventListener('pointermove', move);
         art.addEventListener('pointerleave', rest);
     }

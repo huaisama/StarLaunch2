@@ -565,7 +565,10 @@ namespace StarLaunch
                 ["closeToTray"] = config.CloseToTray,
                 ["rememberWindowSize"] = config.RememberWindowSize,
                 ["cleanInstallCache"] = config.CleanInstallCache,
-                ["checkUpdate"] = config.CheckLauncherUpdate
+                ["checkUpdate"] = config.CheckLauncherUpdate,
+                // 当前是不是管理员身份：设置页据此显示「普通权限 / 管理员」，
+                // 并决定「运行权限」那颗按钮是提权还是降权重启
+                ["elevated"] = ShellLaunch.IsElevated()
             };
         }
 

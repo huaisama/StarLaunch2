@@ -104,9 +104,10 @@ namespace StarLaunch
             }
             catch (Exception ex)
             {
-                // 默认管理员权限带来的副作用：网页内核永远是普通权限的，提权进程
-                // 在「管理员保护」系统上会让它读不到自己的用户数据目录。这种时候
-                // 唯一能救的办法就是以普通权限重启一次（见 Services\Elevation.cs）。
+                // 默认是普通权限（asInvoker），正常不会走到这里。只有用户自己
+                // 「以管理员身份运行」时才会碰上：网页内核永远是普通权限的，
+                // 在「管理员保护」系统上提权进程会让它读不到自己的用户数据目录。
+                // 这种时候唯一能救的办法就是以普通权限重启一次（见 Services\Elevation.cs）。
                 if (Elevation.IsElevated() && TryRestartAsStandardUser(ex.Message))
                 {
                     Close();
@@ -174,7 +175,7 @@ namespace StarLaunch
         {
             var answer = MessageBox.Show(
                 "内嵌浏览器没能启动。\n\n" + reason + "\n\n" +
-                "启动器现在是管理员权限，网页内核却只能跑在普通权限下；" +
+                "启动器这次是以管理员权限运行的，网页内核却只能跑在普通权限下；" +
                 "两者对不上时就会看到这个错误。\n\n" +
                 "要以普通权限重新启动 StarLaunch 吗？（当前窗口会自动关闭）",
                 "StarLaunch", MessageBoxButton.YesNo, MessageBoxImage.Question);
@@ -186,8 +187,8 @@ namespace StarLaunch
 
             MessageBox.Show(
                 "以普通权限重启失败：\n\n" + result.Error + "\n\n" +
-                "可以在 app.manifest 里把 requestedExecutionLevel 改成 asInvoker，" +
-                "重新生成后再试。",
+                "可以直接双击 exe 重新打开（默认就是普通权限），" +
+                "或者在 app.manifest 里确认 requestedExecutionLevel 是 asInvoker。",
                 "StarLaunch", MessageBoxButton.OK, MessageBoxImage.Error);
             return false;
         }

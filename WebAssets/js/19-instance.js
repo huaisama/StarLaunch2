@@ -652,8 +652,6 @@
         if (!inst) return;
 
         const files = assetEntries(inst, kind);
-        const query = (($(cfg.search) && $(cfg.search).value) || '').trim().toLowerCase();
-        const shown = files.filter((file) => !query || file.name.toLowerCase().indexOf(query) !== -1);
         const enabled = files.filter((file) => file.enabled).length;
 
         const versions = versionsMod();
@@ -661,7 +659,7 @@
             ? versions.formatSize(bytes)
             : bytes + ' B');
 
-        list.innerHTML = shown.map((file) => {
+        list.innerHTML = files.map((file) => {
             const disabled = !file.enabled;
             const selected = selectedSet(kind).has(file.name);
             // 列表里不显示 .disabled 后缀（右边的徽标已经说明了状态），
@@ -699,18 +697,45 @@
             count.hidden = files.length === 0;
         }
 
-        const empty = $(cfg.empty);
-        if (empty) {
-            empty.hidden = shown.length > 0;
-            if (!shown.length) {
-                empty.textContent = files.length
-                    ? '没有匹配的' + cfg.noun + '，换个关键词试试。'
-                    : cfg.emptyText;
-            }
-        }
+        // 搜索过滤只藏行，不再重建 DOM（重建会把每一行的图标重新请求一遍）
+        applyAssetFilter(kind, files, cfg);
 
         loadAssetIcons(kind, list);
         renderSelectionBar();
+    }
+
+    /**
+     * 按当前搜索词把不匹配的行藏起来。
+     * 以前搜索是「renderAsset 重建整页」：每敲一个字就把 N 行 innerHTML 重画，
+     * 顺带让宿主重新解压 N 个 jar 取图标 —— 装了两百个 Mod 的实例打字都卡。
+     * 现在行和图标都留在原地，只改 hidden，匹配是纯字符串比较。
+     */
+    function applyAssetFilter(kind, files, cfg) {
+        const conf = cfg || ASSET_KINDS[kind];
+        const list = conf ? $(conf.list) : null;
+        if (!list) return;
+
+        const query = (($(conf.search) && $(conf.search).value) || '').trim().toLowerCase();
+        const entries = files || assetEntries(currentInstance(), kind);
+
+        let shown = 0;
+        for (let index = 0; index < list.children.length; index += 1) {
+            const row = list.children[index];
+            const name = (row.dataset.assetRow || '').toLowerCase();
+            const match = !query || name.indexOf(query) !== -1;
+            if (row.hidden !== !match) row.hidden = !match;
+            if (match) shown += 1;
+        }
+
+        const empty = $(conf.empty);
+        if (empty) {
+            empty.hidden = shown > 0;
+            if (!shown) {
+                empty.textContent = entries.length
+                    ? '没有匹配的' + conf.noun + '，换个关键词试试。'
+                    : conf.emptyText;
+            }
+        }
     }
 
     /* ── 资源自己的图标 ───────────────────────────────────────── */
@@ -722,44 +747,77 @@
      * 让每一行显示它自己的图标（Mod 的 icon.png、材质包 / 光影的 pack.png）。
      * 宿主按「目录 + 文件名」解压对应文件取图标，读不到就 404，
      * 这里保持通用图标不动 —— 不会出现一个破图占位。
+     *
+     * 只给「快看得见」的行取图：宿主每张图都要打开一次 jar / zip，
+     * 一个 200 个 Mod 的实例全取一遍会让打开面板直接卡住。
+     * 用 IntersectionObserver 观察，进入视野（上下各多留 240px）才真请求；
+     * 滚动时新的行自己会进来。重新渲染时先把上一批观察断开，不会越攒越多。
      */
+    let iconObserver = null;
+
     function loadAssetIcons(kind, list) {
         const hostMod = SL.core.mod('host');
         if (!hostMod || typeof hostMod.hasHost !== 'function' || !hostMod.hasHost()) return;
-        if (!list || typeof list.querySelectorAll !== 'function') return;
+        if (!list || !list.children.length) return;
 
         const dir = assetDir(currentInstance(), kind);
         if (!dir) return;
 
-        list.querySelectorAll('[data-icon-name]').forEach((cell) => {
+        if (iconObserver && typeof iconObserver.disconnect === 'function') iconObserver.disconnect();
+        iconObserver = null;
+
+        const cells = Array.from(list.querySelectorAll('[data-icon-name]'));
+
+        if (typeof global.IntersectionObserver !== 'function') {
+            // 老引擎没有 IntersectionObserver：退回「全部直接取」，至少功能不缺
+            cells.forEach((cell) => startAssetIcon(cell, kind, dir));
+            return;
+        }
+
+        const observer = new global.IntersectionObserver((entries) => {
+            entries.forEach((entry) => {
+                if (!entry.isIntersecting) return;
+                observer.unobserve(entry.target);
+                startAssetIcon(entry.target, kind, dir);
+            });
+        }, { rootMargin: '240px 0px' });
+
+        iconObserver = observer;
+        cells.forEach((cell) => {
             if (cell.classList.contains('has-image')) return;
-
-            const name = cell.dataset.iconName || '';
-            const key = kind + '::' + name;
-            if (!name || iconMisses[key]) return;
-
-            const url = '/api/asset-icon?dir=' + encodeURIComponent(dir) +
-                '&name=' + encodeURIComponent(name);
-
-            // 先把 img 放进 DOM 再设 src：图不在文档里时 loading="lazy" 永远不会触发，
-            // 之前的写法就是要等 load 才 append，于是图标一个都出不来。
-            const img = new Image();
-            img.decoding = 'async';
-            img.alt = '';
-            img.className = 'iset-mod-icon-img';
-            cell.classList.add('is-loading-icon');
-            cell.appendChild(img);
-            img.addEventListener('load', () => {
-                cell.classList.remove('is-loading-icon');
-                cell.classList.add('has-image');
-            });
-            img.addEventListener('error', () => {
-                iconMisses[key] = true;
-                img.remove();
-                cell.classList.remove('is-loading-icon');
-            });
-            img.src = url;
+            observer.observe(cell);
         });
+    }
+
+    /** 真正去要一张图标：失败一次就记住，别让它下次还发请求。 */
+    function startAssetIcon(cell, kind, dir) {
+        if (!cell || cell.classList.contains('has-image') || cell.classList.contains('is-loading-icon')) return;
+
+        const name = cell.dataset.iconName || '';
+        const key = kind + '::' + name;
+        if (!name || iconMisses[key]) return;
+
+        const url = '/api/asset-icon?dir=' + encodeURIComponent(dir) +
+            '&name=' + encodeURIComponent(name);
+
+        // 先把 img 放进 DOM 再设 src：图不在文档里时 loading="lazy" 永远不会触发，
+        // 之前的写法就是要等 load 才 append，于是图标一个都出不来。
+        const img = new Image();
+        img.decoding = 'async';
+        img.alt = '';
+        img.className = 'iset-mod-icon-img';
+        cell.classList.add('is-loading-icon');
+        cell.appendChild(img);
+        img.addEventListener('load', () => {
+            cell.classList.remove('is-loading-icon');
+            cell.classList.add('has-image');
+        });
+        img.addEventListener('error', () => {
+            iconMisses[key] = true;
+            img.remove();
+            cell.classList.remove('is-loading-icon');
+        });
+        img.src = url;
     }
 
     /* ── 选中与底部操作栏 ─────────────────────────────────────── */
@@ -811,7 +869,11 @@
     const DRAG_STEP = 12;   // 自动滚动的速度（像素 / 帧）
 
     let dragState = null;
-    let dragRaf = 0;
+    let dragRaf = 0;        // 贴边自动滚动的循环
+    let dragMoveRaf = 0;    // 指针移动合并：一帧最多处理一次
+    let dragPendingRow = null;
+    let dragPendingX = 0;
+    let dragPendingY = 0;
     let swallowClick = false;
 
     /** 列表里当前看得到的行（搜索过滤之后的那批，顺序就是屏幕顺序）。 */
@@ -820,10 +882,40 @@
         return cfg ? $$(cfg.list + ' .iset-mod-row') : [];
     }
 
+    /**
+     * mousemove 每帧可能来好几百个事件（高刷鼠标），而「跨到哪一行 + 贴没贴边」
+     * 一帧只需要算一次：指针状态先记下，真正的选中改写合并到下一帧。
+     */
+    function scheduleDragMove(row, clientX, clientY) {
+        dragPendingRow = row;
+        dragPendingX = clientX;
+        dragPendingY = clientY;
+        if (dragMoveRaf) return;
+        dragMoveRaf = requestAnimationFrame(flushDragMove);
+    }
+
+    function flushDragMove() {
+        dragMoveRaf = 0;
+        if (!dragState) return;
+
+        if (dragPendingRow) {
+            extendDragToRow(dragPendingRow);
+            dragPendingRow = null;
+        }
+        dragState.x = dragPendingX;
+        dragState.y = dragPendingY;
+        dragState.edge = dragEdgeFor(dragPendingY);
+        if (dragState.edge !== 0 && !dragRaf) dragRaf = requestAnimationFrame(pumpDragScroll);
+    }
+
     /** 只改选中态，不重建列表 —— 拖动时每跨一行都会调一次。 */
     function paintAssetSelection(kind) {
         const set = selectedSet(kind);
-        visibleRows(kind).forEach((node) => {
+        // 拖动中直接用开始那一刻抓好的行表：别每跨一行就 querySelectorAll 一遍全列表
+        const rows = (dragState && dragState.kind === kind && dragState.rows)
+            ? dragState.rows
+            : visibleRows(kind);
+        rows.forEach((node) => {
             const on = set.has(node.dataset.assetRow);
             if (node.classList.contains('is-selected') === on) return;
             node.classList.toggle('is-selected', on);
@@ -853,11 +945,21 @@
         const index = rows.findIndex((node) => node.dataset.assetRow === name);
         if (index === -1) return;
 
+        /* 拖动期间会反复问「这一行是第几个」，把行表和下标表抓一次就够了。
+           以前每跨一行都 visibleRows()（一次全列表 querySelectorAll）+ findIndex。
+           内容区的位置也在按下时量一次：mousemove 里读 getBoundingClientRect
+           会和上一帧刚写的样式打架，每次都强制一次同步布局。 */
+        const indexOf = new Map();
+        rows.forEach((node, position) => indexOf.set(node.dataset.assetRow, position));
+
         const set = selectedSet(kind);
         dragState = {
             kind: kind,
             name: name,
             index: index,
+            rows: rows,
+            indexOf: indexOf,
+            scrollRect: scrollBoxRect(),
             base: new Set(set),   // 按下之前的选择，拖回去时用它还原
             changed: false,
             reached: index,
@@ -881,9 +983,11 @@
         const kind = dragState.kind;
         if (row.dataset.assetKind !== kind) return;
 
-        const rows = visibleRows(kind);
-        const index = rows.findIndex((node) => node.dataset.assetRow === row.dataset.assetRow);
-        if (index === -1 || index === dragState.reached) return;
+        const rows = dragState.rows || visibleRows(kind);
+        const index = dragState.indexOf
+            ? dragState.indexOf.get(row.dataset.assetRow)
+            : rows.findIndex((node) => node.dataset.assetRow === row.dataset.assetRow);
+        if (index == null || index === -1 || index === dragState.reached) return;
         dragState.reached = index;
 
         const from = Math.min(dragState.index, index);
@@ -901,12 +1005,18 @@
         paintAssetSelection(kind);
     }
 
+    /** 内容区（可滚动那一块）的位置；量不到合理高度时返回 null。 */
+    function scrollBoxRect() {
+        const box = $('#isetScroll');
+        if (!box) return null;
+        const rect = box.getBoundingClientRect();
+        return rect.height < 80 ? null : rect;   // 布局还没算出来（首帧 / jsdom）就别滚
+    }
+
     /** 指针贴着内容区上下边缘时自动滚，方便一口气选完一长串。 */
     function dragEdgeFor(clientY) {
-        const box = $('#isetScroll');
-        if (!box) return 0;
-        const rect = box.getBoundingClientRect();
-        if (rect.height < 80) return 0;   // 布局还没算出来（首帧 / jsdom）就别滚
+        const rect = (dragState && dragState.scrollRect) || scrollBoxRect();
+        if (!rect) return 0;
         if (clientY < rect.top + DRAG_EDGE) return -DRAG_STEP;
         if (clientY > rect.bottom - DRAG_EDGE) return DRAG_STEP;
         return 0;
@@ -935,19 +1045,16 @@
         dragRaf = requestAnimationFrame(pumpDragScroll);
     }
 
-    function updateDragPointer(event) {
-        if (!dragState) return;
-        dragState.x = event.clientX;
-        dragState.y = event.clientY;
-        dragState.edge = dragEdgeFor(event.clientY);
-        if (dragState.edge !== 0 && !dragRaf) dragRaf = requestAnimationFrame(pumpDragScroll);
-    }
-
     function endRowDrag() {
         if (dragRaf) {
             cancelAnimationFrame(dragRaf);
             dragRaf = 0;
         }
+        if (dragMoveRaf) {
+            cancelAnimationFrame(dragMoveRaf);
+            dragMoveRaf = 0;
+        }
+        dragPendingRow = null;
         if (!dragState) return;
 
         // 这次手势已经改过选择：紧跟着补上来的那个 click 不要再翻转一次
@@ -1478,9 +1585,8 @@
                 endRowDrag();
                 return;
             }
-            const row = event.target.closest('[data-asset-row]');
-            if (row) extendDragToRow(row);
-            updateDragPointer(event);
+            // 指针位置先记下来，跨行 + 贴边判断 + 重画合并到下一帧做一次
+            scheduleDragMove(event.target.closest('[data-asset-row]'), event.clientX, event.clientY);
         });
 
         // 松手可能发生在浮层外面，所以挂到 document 上
@@ -1693,10 +1799,26 @@
             });
         }
 
-        /* 资源管理：三个页面各有一根搜索框，输入时只重画自己那一页 */
+        /* 资源管理：三个页面各有一根搜索框。
+           只藏行、不重建 DOM —— 一帧最多过滤一次，打字期间不会反复请求图标。 */
         ASSET_LIST.forEach((kind) => {
             const input = $(ASSET_KINDS[kind].search);
-            if (input) input.addEventListener('input', () => renderAsset(kind, currentFromUi()));
+            if (!input) return;
+            let frame = 0;
+            input.addEventListener('input', () => {
+                if (frame) return;
+                frame = window.requestAnimationFrame(() => {
+                    frame = 0;
+                    applyAssetFilter(kind);
+                });
+            });
+            input.addEventListener('search', () => {
+                if (frame) return;
+                frame = window.requestAnimationFrame(() => {
+                    frame = 0;
+                    applyAssetFilter(kind);
+                });
+            });
         });
 
         /* 导出 */
@@ -1965,6 +2087,7 @@
         fill,
         renderMods,
         renderAsset,
+        applyAssetFilter,
         renderAssets,
         renderSelectionBar,
         runBarAction,

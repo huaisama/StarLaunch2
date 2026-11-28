@@ -7,8 +7,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Resources\favicon.ico</ApplicationIcon>
-    <!-- 默认管理员权限：清单里是 requireAdministrator，双击就会弹 UAC。
-         想改回普通权限只需改 app.manifest 里的 requestedExecutionLevel。 -->
+    <!-- 清单里是 asInvoker（普通权限）：双击不弹 UAC，WebView2 也不会在
+         「管理员保护」的系统上因为用户身份错位而白屏。
+         真要管理员的功能（内存优化的待机列表清理等）由界面按需提权重启，
+         见 Services\Elevation.cs；想改回默认提权就改 app.manifest 里那行。 -->
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
 
